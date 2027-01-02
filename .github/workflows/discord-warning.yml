@@ -18,7 +18,8 @@ jobs:
       - name: Checkout current and previous versions
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Find and send new warnings
         env:
@@ -45,49 +46,51 @@ jobs:
                   "Missing DISCORD_WARNING_WEBHOOK repository secret."
               )
 
-          def load_json_file(path):
-              try:
-                  with open(path, "r", encoding="utf-8") as file:
-                      return json.load(file)
-              except FileNotFoundError:
-                  print(f"{path} was not found.")
-                  return {"features": []}
-              except json.JSONDecodeError as error:
-                  raise SystemExit(
-                      f"Could not read {path} as JSON: {error}"
-                  )
+          # A missing baseline must never turn the entire map into new warnings.
+          if int(os.environ.get("GITHUB_RUN_ATTEMPT","1")) != 1:
+              print("Ignoring a rerun to avoid duplicate webhook delivery.")
+              raise SystemExit(0)
+
+          def checked(data):
+              if (not isinstance(data, dict) or data.get("type") != "FeatureCollection"
+                      or not isinstance(data.get("features"),list)):
+                  raise SystemExit("Invalid warning collection. No messages sent.")
+              for item in data["features"]:
+                  if not isinstance(item,dict) or not isinstance(item.get("properties"),dict):
+                      raise SystemExit("Invalid warning record. No messages sent.")
+              return data
 
           def load_previous_data():
-              if not before_sha or set(before_sha) == {"0"}:
-                  print("No previous commit is available.")
-                  return {"features": []}
-
+              import re
+              if not re.fullmatch(r"[a-fA-F0-9]{40,64}",before_sha) or not before_sha.strip("0"):
+                  raise SystemExit("Missing baseline. No warnings sent.")
               try:
-                  previous_text = subprocess.check_output(
-                      ["git", "show", f"{before_sha}:{FILE}"],
-                      text=True,
-                      stderr=subprocess.STDOUT
-                  )
-
-                  return json.loads(previous_text)
-
-              except subprocess.CalledProcessError as error:
-                  print(
-                      "Could not load the previous warning file:",
-                      error.output
-                  )
-                  return {"features": []}
-
-              except json.JSONDecodeError as error:
-                  print(
-                      "The previous warning file was not valid JSON:",
-                      error
-                  )
-                  return {"features": []}
+                  raw = subprocess.check_output(["git","show",f"{before_sha}:{FILE}"],text=True)
+                  return checked(json.loads(raw))
+              except (subprocess.CalledProcessError, ValueError, OSError):
+                  raise SystemExit("Cannot read the previous file. No warnings sent.")
 
           def warning_id(feature):
-              properties = feature.get("properties") or {}
-              return str(properties.get("id") or "").strip()
+              p=feature["properties"]
+              return str(p.get("id") or p.get("warning_id") or p.get("uuid") or "").strip()
+
+          def eligible(p):
+              if p.get("test_only") or p.get("draft") or p.get("cancelled"):
+                  return False
+              if str(p.get("status","")).lower() in ("cancelled","canceled","expired","test","draft"):
+                  return False
+              if str(p.get("revision_action","new")).lower() != "new":
+                  return False
+              expires=p.get("expires_iso") or p.get("expires_at") or p.get("expires")
+              if not expires:
+                  return False
+              try:
+                  end=datetime.fromisoformat(str(expires).replace("Z","+00:00"))
+                  if end.tzinfo is None:
+                      end=end.replace(tzinfo=local_timezone)
+                  return end > datetime.now(local_timezone)
+              except ValueError:
+                  return False
 
           def format_time(value):
               if not value:
@@ -127,21 +130,30 @@ jobs:
 
               return text
 
-          current_data = load_json_file(FILE)
-          previous_data = load_previous_data()
-
-          old_ids = {
-              warning_id(feature)
-              for feature in previous_data.get("features", [])
-              if warning_id(feature)
-          }
-
-          new_features = [
-              feature
-              for feature in current_data.get("features", [])
-              if warning_id(feature)
-              and warning_id(feature) not in old_ids
-          ]
+          previous_data=load_previous_data()
+          with open(FILE,encoding="utf-8") as file:
+              current_data=checked(json.load(file))
+          old_ids={warning_id(item) for item in previous_data["features"] if warning_id(item)}
+          seen=set(old_ids)
+          new_features=[]
+          # The editor stamps a new set of IDs on every write, including empty sets for
+          # edits and removals. Legacy writers still need a valid before/after comparison.
+          allowed=None
+          if "cestof_dispatch" in current_data:
+              batch=current_data["cestof_dispatch"]
+              prior=previous_data.get("cestof_dispatch") or {}
+              if (not isinstance(batch,dict) or not batch.get("write_id")
+                      or not isinstance(batch.get("new_ids"),list)
+                      or not all(isinstance(s,str) and s.strip() for s in batch["new_ids"])):
+                  raise SystemExit("Invalid publication metadata. No alerts sent.")
+              allowed=set(batch["new_ids"]) if batch["write_id"] != prior.get("write_id") else set()
+          for item in current_data["features"]:
+              key=warning_id(item)
+              if not key or key in seen or (allowed is not None and key not in allowed):
+                  continue
+              seen.add(key)
+              if eligible(item["properties"]):
+                  new_features.append(item)
 
           print(f"Previous warning IDs: {len(old_ids)}")
           print(f"New warnings found: {len(new_features)}")
@@ -317,3 +329,6 @@ jobs:
           if not new_features:
               print("No new warnings were added. Nothing was sent.")
           PY
+
+
+
